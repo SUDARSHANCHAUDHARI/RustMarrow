@@ -104,6 +104,12 @@ impl Store {
         }
         let json = serde_json::to_string_pretty(&chunks)?;
         std::fs::write(path, json)?;
+        // Same contents as the DB (emails, Slack DMs): owner-only, like the DB file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(chunks.len())
     }
 
@@ -565,6 +571,21 @@ pub(crate) mod tests {
         assert!(!inside.exists());
 
         let _ = std::fs::remove_dir_all(vault);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn export_file_is_owner_only() {
+        let db_path = temp_db_path("perm");
+        let out = temp_db_path("perm-out").with_extension("json");
+        store_at(&db_path).export_json(&out).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_file(out);
         let _ = std::fs::remove_file(db_path);
     }
 
