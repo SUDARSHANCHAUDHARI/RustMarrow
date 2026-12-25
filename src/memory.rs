@@ -428,26 +428,46 @@ impl Store {
 
         let path = dir.join(note_file_name(&chunk.title, &chunk.source_id));
 
+        // Titles, bodies and labels come from other people (emails, invites, issues on a
+        // public repo): quote the frontmatter and escape the body so they stay plain text.
         let tags_yaml = chunk
             .tags
             .iter()
-            .map(|t| format!("  - {t}"))
+            .map(|t| format!("  - {}", yaml_str(t)))
             .collect::<Vec<_>>()
             .join("\n");
 
         let md = format!(
             "---\nsource: {}\nid: {}\nurl: {}\ntags:\n{}\n---\n\n# {}\n\n{}",
-            chunk.source,
-            chunk.source_id,
-            chunk.url.as_deref().unwrap_or(""),
+            yaml_str(&chunk.source),
+            yaml_str(&chunk.source_id),
+            yaml_str(chunk.url.as_deref().unwrap_or("")),
             tags_yaml,
-            chunk.title,
-            chunk.content
+            md_escape(&chunk.title.replace(['\r', '\n'], " ")),
+            md_escape(&chunk.content)
         );
 
         std::fs::write(path, md)?;
         Ok(())
     }
+}
+
+/// A double-quoted YAML scalar. JSON string syntax is valid YAML.
+fn yaml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default()
+}
+
+/// Backslash-escapes the Markdown/HTML characters that would turn untrusted text into
+/// links, embeds, remote images or raw HTML in Obsidian. Newlines are kept.
+fn md_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '`' | '[' | ']' | '<' | '>' | '&' | '|') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Obsidian note name: title plus source id, so two chunks with the same title do not
@@ -569,6 +589,47 @@ pub(crate) mod tests {
 
         store.clear("gmail").unwrap();
         assert!(!inside.exists());
+
+        let _ = std::fs::remove_dir_all(vault);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn obsidian_note_escapes_untrusted_text() {
+        let db_path = temp_db_path("escape");
+        let vault = temp_db_path("vault-esc").with_extension("");
+        let store = Store::new(
+            Database::open(&db_path).unwrap(),
+            db_path.clone(),
+            Some(vault.clone()),
+        );
+        store
+            .ingest(&Chunk {
+                source: "gmail".into(),
+                source_id: "m1".into(),
+                title: "Hi\n---\nx: y".into(),
+                content: "![p](https://evil.example/p.png) <img src=x> a|b `c` \\ &amp;\nline2"
+                    .into(),
+                url: None,
+                tags: vec!["bug: urgent".into()],
+            })
+            .unwrap();
+
+        let dir = vault.join("Marrow").join("gmail");
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let md = std::fs::read_to_string(file).unwrap();
+        assert!(md.contains("  - \"bug: urgent\""), "{md}");
+        assert!(md.contains("# Hi --- x: y\n"), "{md}");
+        assert!(md.contains(
+            "!\\[p\\](https://evil.example/p.png) \\<img src=x\\> a\\|b \\`c\\` \\\\ \\&amp;\nline2"
+        ));
+        // The DB keeps the raw text for search and the agent.
+        assert_eq!(store.search_display("img", 10).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(vault);
         let _ = std::fs::remove_file(db_path);
